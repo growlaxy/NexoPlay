@@ -1,0 +1,43 @@
+# Dependencies and generated distributions
+node_modules/
+dist/
+build/
+release/
+resources/
+*.zip
+*.exe
+*.dll
+*.asar
+*.pak
+*.dmp
+*.log
+coverage/
+
+# Never commit browser profile data or credentials
+.env
+.env.*
+!.env.example
+workspace.json
+Partitions/
+Default/
+Local Storage/
+Session Storage/
+IndexedDB/
+Cookies
+Cookies-journal
+Login Data*
+Web Data*
+GPUCache/
+Code Cache/
+Cache/
+nexoplay-user-data/
+user-data/
+
+# Tools and operating systems
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/

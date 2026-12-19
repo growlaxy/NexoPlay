@@ -1,0 +1,11 @@
+{
+  "name": "nexoplay",
+  "productName": "NexoPlay",
+  "version": "1.1.0",
+  "description": "Workspace local para jogos de navegador",
+  "main": "main.js",
+  "private": true,
+  "engines": { "node": ">=24" },
+  "scripts": { "start": "electron .", "test": "node --test tests/*.test.js" },
+  "devDependencies": { "electron": "45.8.2" }
+}
