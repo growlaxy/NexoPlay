@@ -1,10 +1,11 @@
 'use strict';
 
-const { app, BrowserWindow, WebContentsView, Menu, session, ipcMain, shell, dialog } = require('electron');
+const { app, BrowserWindow, BaseWindow, WebContentsView, Menu, session, ipcMain, shell, dialog, screen } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
-const { MAX_PROFILES, validateAddress, isAllowedURL, hostLabel, clampZoom, createProfile, normalizeConfig, visibleProfiles, trim } = require('./core');
-const { MAX_VISIBLE, normalizeMosaic, normalizeSplit, validLayout, validLimit, parseKey } = require('./ui/mosaic');
+const { MAX_PROFILES, validateAddress, isAllowedURL, hostLabel, clampZoom, createProfile, normalizeConfig, visibleProfiles, trim, reorderOpenProfiles } = require('./core');
+const { MAX_VISIBLE, normalizeMosaic, normalizeSplit, validLayout, validLimit, parseKey, layoutApplies } = require('./ui/mosaic');
+const { normalizeTheme, paletteFor } = require('./ui/themes');
 
 app.enableSandbox();
 app.setName('NexoPlay');
@@ -76,6 +77,24 @@ function safeSession(id) {
   ses.on('will-download', (event) => event.preventDefault());
   return ses;
 }
+function isFloating(tab) {
+  return !!(tab?.floatingWindow && !tab.floatingWindow.isDestroyed());
+}
+function embeddedOpenProfiles() {
+  return config.profiles.filter(p=>p.open&&!isFloating(runtime.get(p.id)));
+}
+function mosaicAnchor(peers=embeddedOpenProfiles()){
+  const activeIndex=config.profiles.findIndex(p=>p.id===config.activeId);
+  return peers.find(p=>p.id===config.activeId)||
+    peers.find(p=>config.profiles.indexOf(p)>=activeIndex)||peers.at(-1);
+}
+function workspaceProfiles() {
+  if(config.mode!=='grid') return visibleProfiles(config);
+  const embedded=embeddedOpenProfiles();
+  if(!embedded.length)return [];
+  // A floated selection does not consume a mosaic slot.
+  return visibleProfiles({...config,profiles:embedded,activeId:mosaicAnchor(embedded)?.id});
+}
 function snapshot() {
   const active = getActive();
   const profiles = config.profiles.map(p => {
@@ -92,14 +111,14 @@ function snapshot() {
     }
     return { ...p, host: hostLabel(p.url), status: !p.open ? 'closed' : t?.status || 'loading',
       currentUrl, pageTitle: t?.pageTitle || '', detail: t?.detail || '',
-      audible: t?.audible || false, back, forward };
+      audible: t?.audible || false, floating: isFloating(t), back, forward };
   });
   const opened = profiles.filter(p => p.open);
-  const selected = visibleProfiles(config).map(p => p.id);
+  const selected = workspaceProfiles().map(p => p.id);
   return {
     profiles, activeId: active?.id || null, mode: config.mode, sidebar: config.sidebar,
     visibleIds: selected, startupWarning, version: app.getVersion(),
-    mosaic: config.mosaic, fullscreen: !!(win && !win.isDestroyed() && win.isFullScreen()),
+    mosaic: config.mosaic, focusCompact: config.focusCompact, theme: config.theme, floatingCount: opened.filter(p=>p.floating).length, mosaicAnchorId:mosaicAnchor()?.id||null, fullscreen: !!(win && !win.isDestroyed() && win.isFullScreen()),
     openedCount: opened.length, onlineCount: opened.filter(p => p.status === 'ready' || p.status === 'loading').length
   };
 }
@@ -191,7 +210,7 @@ function ensureView(profile) {
     allowRunningInsecureContent: false, backgroundThrottling: false, webviewTag: false,
     devTools: false
   } });
-  const tab = { id: profile.id, view, status: 'loading', currentUrl: profile.url, pageTitle: '', detail: '', audible: false, popups: new Set(), started: Date.now() };
+  const tab = { id: profile.id, view, status: 'loading', currentUrl: profile.url, pageTitle: '', detail: '', audible: false, popups: new Set(), floatingWindow:null, started: Date.now() };
   runtime.set(profile.id, tab);
   const wc = view.webContents;
   view.setBackgroundColor('#10151f');
@@ -201,12 +220,22 @@ function ensureView(profile) {
   installNavigationGuards(wc, tab);
   wc.setAudioMuted(profile.muted);
   wc.setBackgroundThrottling(false);
-  wc.on('before-input-event', (event, input) => handleShortcut(event, input, wc));
-  wc.on('focus', () => {
-    if (getProfile(profile.id)?.open && config.activeId !== profile.id && config.mode === 'grid') {
+  // Electron can emit focus when a native view is shown/restored, even
+  // without an interaction. Keep the saved selection through relayouts;
+  // activate a game when the user actually interacts with its view.
+  const activateInteractedView = () => {
+    if (getProfile(profile.id)?.open && config.activeId !== profile.id &&
+        (isFloating(tab) || (config.mode === 'grid' && view.getVisible()))) {
       config.activeId = profile.id;
       changed();
     }
+  };
+  wc.on('before-input-event', (event, input) => {
+    if (input.type === 'keyDown') activateInteractedView();
+    handleShortcut(event, input, wc);
+  });
+  wc.on('before-mouse-event', (_event, mouse) => {
+    if (mouse.type === 'mouseDown') activateInteractedView();
   });
   wc.on('did-start-loading', () => { tab.status = 'loading'; tab.detail = ''; pushState(); });
   wc.on('did-stop-loading', () => {
@@ -248,10 +277,97 @@ function ensureView(profile) {
   startLoad(tab, profile.url);
   return tab;
 }
+function fitFloating(tab) {
+  const child=tab?.floatingWindow;
+  if(!child||child.isDestroyed()||tab.view.webContents.isDestroyed())return;
+  const [width,height]=child.getContentSize();
+  tab.view.setBounds({x:0,y:0,width:Math.max(1,width),height:Math.max(1,height)});
+  tab.view.setVisible(true);
+}
+function releaseFloating(tab,reattach=true) {
+  const child=tab?.floatingWindow;
+  if(!child)return;
+  tab.floatingWindow=null;
+  try {if(!child.isDestroyed())child.contentView.removeChildView(tab.view);}catch{}
+  if(reattach&&win&&!win.isDestroyed()&&!shuttingDown&&runtime.get(tab.id)===tab&&!tab.view.webContents.isDestroyed()){
+    // Reattach the existing WebContentsView, not a newly loaded webpage.
+    win.contentView.addChildView(tab.view);
+    tab.view.setVisible(false);
+  }
+  try{if(!child.isDestroyed())child.destroy();}catch{}
+  if(reattach){
+    lastBounds=[];reconcileViews();pushState();
+  }
+}
+function floatingBounds(){
+  const display=screen.getDisplayMatching(win.getBounds()).workArea;
+  const width=Math.min(display.width,Math.max(340,Math.min(550,Math.round(display.width*.35))));
+  const height=Math.min(display.height,Math.max(230,Math.min(390,Math.round(width*.73))));
+  const offset=(Array.from(runtime.values()).filter(isFloating).length%5)*22;
+  return {x:Math.max(display.x,display.x+display.width-width-18-offset),
+    y:Math.max(display.y,display.y+display.height-height-18-offset),width,height};
+}
+function floatProfile(id){
+  const p=getProfile(id);
+  if(!p?.open)throw new Error('Abra a aba antes de destacá-la.');
+  const tab=ensureView(p);
+  if(isFloating(tab)){releaseFloating(tab,true);return;}
+  if(tab.view.webContents.isDestroyed()||tab.status==='error')throw new Error('Recarregue a sessão antes de abrir a janela flutuante.');
+  let child;
+  try {
+    child=new BaseWindow({
+      ...floatingBounds(),title:'NexoPlay · '+p.title+' · Flutuante',show:false,
+      minWidth:230,minHeight:170,resizable:true,alwaysOnTop:true,
+      minimizable:true,maximizable:true,skipTaskbar:false,backgroundColor:paletteFor(config.theme).base,
+      icon:path.join(__dirname,'ui','icon.png')
+    });
+    child.setMenuBarVisibility?.(false);
+    child.setAlwaysOnTop(true);
+    tab.view.setVisible(false);
+    win.contentView.removeChildView(tab.view);
+    child.contentView.addChildView(tab.view);
+    tab.floatingWindow=child;
+    child.on('resize',()=>fitFloating(tab));
+    child.on('close',(event)=>{
+      if(tab.floatingWindow!==child)return;
+      if(shuttingDown||runtime.get(id)!==tab)return;
+      event.preventDefault();
+      releaseFloating(tab,true);
+    });
+    child.on('closed',()=>{
+      if(tab.floatingWindow!==child)return;
+      tab.floatingWindow=null;
+      if(win&&!win.isDestroyed()&&!shuttingDown&&runtime.get(id)===tab&&!tab.view.webContents.isDestroyed()){
+        win.contentView.addChildView(tab.view);
+        tab.view.setVisible(false);
+        lastBounds=[];reconcileViews();
+      }
+      pushState();
+    });
+    fitFloating(tab);
+    child.show();
+    config.activeId=id;
+    lastBounds=[];reconcileViews();changed();
+  }catch(err){
+    tab.floatingWindow=null;
+    try{if(child&&!child.isDestroyed())child.contentView.removeChildView(tab.view);}catch{}
+    try{if(win&&!win.isDestroyed())win.contentView.addChildView(tab.view);}catch{}
+    try{if(child&&!child.isDestroyed())child.destroy();}catch{}
+    reconcileViews();
+    throw new Error('Não foi possível abrir a janela flutuante: '+trim(err.message,120));
+  }
+}
+function focusFloating(id){
+  const child=runtime.get(id)?.floatingWindow;
+  if(!child||child.isDestroyed())throw new Error('Essa janela flutuante não está aberta.');
+  if(child.isMinimized())child.restore();
+  child.show();child.focus();
+}
 function destroyView(id) {
   const tab = runtime.get(id);
   if (!tab) return;
   runtime.delete(id);
+  releaseFloating(tab,false);
   for (const child of tab.popups) if (!child.isDestroyed()) child.destroy();
   try {
     if (win && !win.isDestroyed()) win.contentView.removeChildView(tab.view);
@@ -304,10 +420,11 @@ function navigate(id, raw) {
 }
 function reconcileViews() {
   if (!win || win.isDestroyed()) return;
-  const visible = new Set(visibleProfiles(config).map(p => p.id));
+  const visible = new Set(workspaceProfiles().map(p => p.id));
   const [cw, ch] = win.getContentSize();
   const layouts = new Map(lastBounds.map(b => [b.id, b]));
   for (const tab of runtime.values()) {
+    if(isFloating(tab)){fitFloating(tab);continue;}
     if (!visible.has(tab.id) || tab.status === 'error') { tab.view.setVisible(false); continue; }
     const b = layouts.get(tab.id);
     if (!b) { tab.view.setVisible(false); continue; }
@@ -338,26 +455,42 @@ function refreshMosaic(next = config.mosaic) {
   reconcileViews();
   changed();
 }
-function toggleFullscreen() {
-  if (!win || win.isDestroyed()) return;
-  win.setFullScreen(!win.isFullScreen());
+function toggleArea() {
+  if(config.mode==='grid')refreshMosaic({...config.mosaic,compact:!config.mosaic.compact});
+  else if(config.mode==='focus'){
+    config.focusCompact=!config.focusCompact;
+    lastBounds=[];reconcileViews();changed();
+  }
+}
+function toggleFullscreen(target=win) {
+  if (!target || target.isDestroyed()) return;
+  target.setFullScreen(!target.isFullScreen());
   pushState();
+}
+function applyTheme() {
+  const base=paletteFor(config.theme).base;
+  if(win&&!win.isDestroyed())win.setBackgroundColor(base);
+  for(const tab of runtime.values()){
+    if(isFloating(tab))tab.floatingWindow.setBackgroundColor?.(base);
+  }
 }
 function handleShortcut(event, input, source) {
   if (input.type !== 'keyDown' || input.isAutoRepeat) return;
   const ctrl = input.control || input.meta;
   const key = input.key.toLowerCase();
+  const sourceTab=Array.from(runtime.values()).find(t=>t.view.webContents===source);
   if (key === 'f11' && !ctrl && !input.alt) {
     event.preventDefault();
-    toggleFullscreen();
+    toggleFullscreen(isFloating(sourceTab)?sourceTab.floatingWindow:win);
     return;
   }
   if (!ctrl || input.alt) return;
-  if (key === 'm' && input.shift && config.mode === 'grid') {
+  if (key === 'm' && input.shift && ['grid','focus'].includes(config.mode) && !isFloating(sourceTab)) {
     event.preventDefault();
-    refreshMosaic({...config.mosaic, compact:!config.mosaic.compact});
+    toggleArea();
     return;
   }
+  if(isFloating(sourceTab)&&key==='w'){event.preventDefault();releaseFloating(sourceTab,true);return;}
   const send = name => {
     win.webContents.focus();
     win.webContents.send('nexo:shortcut', name);
@@ -368,7 +501,7 @@ function handleShortcut(event, input, source) {
   else if (key === 'tab') { event.preventDefault(); moveActive(input.shift ? -1 : 1); }
   else if (key === 'r') {
     if (source === win.webContents && config.mode === 'home') return;
-    event.preventDefault(); if (config.activeId) retryProfile(config.activeId);
+    event.preventDefault(); if (sourceTab?.id||config.activeId) retryProfile(sourceTab?.id||config.activeId);
   } else if (/^[1-9]$/.test(key)) {
     const p = config.profiles.filter(p => p.open)[Number(key) - 1];
     if (p) { event.preventDefault(); setActive(p.id); }
@@ -404,6 +537,7 @@ function installIPC() {
           if (!p) throw new Error('Sessão não encontrada.');
           const address = validateAddress(url);
           p.title = trim(title, 64) || hostLabel(address);
+          if(isFloating(tab))tab.floatingWindow.setTitle('NexoPlay · '+p.title+' · Flutuante');
           const addressChanged = p.url !== address;
           p.url = address;
           if (p.open && addressChanged) navigate(p.id, address);
@@ -437,16 +571,30 @@ function installIPC() {
           }
           break;
         case 'sidebar': config.sidebar = !config.sidebar; lastBounds = []; reconcileViews(); changed(); break;
-        case 'mosaic-compact':
-          refreshMosaic({...config.mosaic, compact: !config.mosaic.compact}); break;
+        case 'mosaic-compact': // retain the previous action for update compatibility
+        case 'area-compact': toggleArea(); break;
+        case 'theme':
+          config.theme=normalizeTheme(value);
+          applyTheme();changed();break;
+        case 'reorder-tabs':
+          config.profiles=reorderOpenProfiles(config.profiles,value);
+          lastBounds=[];reconcileViews();changed();break;
+        case 'pip': floatProfile(id||active?.id); break;
+        case 'pip-focus': focusFloating(id||active?.id); break;
         case 'mosaic-preferences':
           {
             // Only accept the explicit display preferences. The saved profile IDs,
             // cookies and session partitions remain untouched by layout changes.
             const prefs = value || {};
             const next = { ...config.mosaic };
-            if (validLayout(prefs.layout)) next.layout = prefs.layout;
             if (validLimit(prefs.limit)) next.limit = Number(prefs.limit);
+            const peers=embeddedOpenProfiles();
+            const anchor=Math.max(0,peers.findIndex(p=>p.id===mosaicAnchor(peers)?.id));
+            const proposedCount=Math.min(next.limit,Math.max(0,peers.length-Math.floor(anchor/next.limit)*next.limit));
+            if (layoutApplies(prefs.layout,proposedCount)) {
+              next.layout=prefs.layout;
+              if(proposedCount>0)next.layoutsByCount={...next.layoutsByCount,[String(proposedCount)]:prefs.layout};
+            }
             if (typeof prefs.compact === 'boolean') next.compact = prefs.compact;
             if (typeof prefs.headers === 'boolean') next.headers = prefs.headers;
             if (parseKey(prefs.resetKey)) {
@@ -457,7 +605,7 @@ function installIPC() {
             // Optional, user-selected zoom affects only sessions on this page.
             if (prefs.zoom !== '' && prefs.zoom != null && Number.isFinite(Number(prefs.zoom))) {
               const zoom = clampZoom(prefs.zoom);
-              for (const profile of visibleProfiles(config)) {
+              for (const profile of workspaceProfiles()) {
                 profile.zoom = zoom;
                 const contents = runtime.get(profile.id)?.view.webContents;
                 if (contents && !contents.isDestroyed()) contents.setZoomFactor(zoom);
@@ -488,8 +636,9 @@ function installIPC() {
         case 'fullscreen': toggleFullscreen(); break;
         case 'page':
           {
-            const current = config.profiles.filter(item => item.open);
-            const index = Math.max(0, current.findIndex(item => item.id === config.activeId));
+            const current = config.mode==='grid'?embeddedOpenProfiles():config.profiles.filter(item => item.open);
+            const selected=current.findIndex(item=>item.id===config.activeId);
+            const index=selected>=0?selected:Math.max(0,current.findIndex(item=>item.id===mosaicAnchor(current)?.id));
             const size = config.mosaic.limit;
             const start = Math.floor(index / size) * size + (value === 'previous' ? -size : size);
             if (current[start]) setActive(current[start].id);
@@ -517,7 +666,7 @@ function createWindow() {
   win = new BrowserWindow({
     title: 'NexoPlay · Seu espaço de jogos', width: 1360, height: 870,
     minWidth: 850, minHeight: 560, show: false, autoHideMenuBar: true,
-    backgroundColor: '#0b101a', icon: path.join(__dirname, 'ui', 'icon.png'),
+    backgroundColor: paletteFor(config.theme).base, icon: path.join(__dirname, 'ui', 'icon.png'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'), sandbox: true,
       contextIsolation: true, nodeIntegration: false, webSecurity: true,

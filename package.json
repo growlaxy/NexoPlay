@@ -1,7 +1,7 @@
 {
   "name": "nexoplay",
   "productName": "NexoPlay",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Workspace local para jogos de navegador",
   "main": "main.js",
   "private": true,

@@ -2,6 +2,7 @@
 
 const { randomUUID } = require('node:crypto');
 const { normalizeMosaic } = require('./ui/mosaic');
+const { normalizeTheme } = require('./ui/themes');
 
 const MAX_PROFILES = 80;
 const MAX_ZOOM = 1.5;
@@ -51,7 +52,7 @@ function createProfile(input = {}) {
   };
 }
 function normalizeConfig(raw) {
-  const out = { profiles: [], activeId: null, mode: 'home', sidebar: true, mosaic: normalizeMosaic(raw?.mosaic) };
+  const out = { profiles: [], activeId: null, mode: 'home', sidebar: true, focusCompact: raw?.focusCompact === true, theme: normalizeTheme(raw?.theme), mosaic: normalizeMosaic(raw?.mosaic) };
   if (!raw || typeof raw !== 'object') return out;
   const ids = new Set();
   for (const item of Array.isArray(raw.profiles) ? raw.profiles.slice(0, MAX_PROFILES) : []) {
@@ -79,4 +80,15 @@ function visibleProfiles(config) {
   const size = normalizeMosaic(config.mosaic).limit;
   return config.mode === 'grid' ? open.slice(Math.floor(idx / size) * size, Math.floor(idx / size) * size + size) : [open[idx]];
 }
-module.exports = { MAX_PROFILES, validateAddress, isAllowedURL, hostLabel, clampZoom, createProfile, normalizeConfig, visibleProfiles, trim };
+function reorderOpenProfiles(profiles,order) {
+  const opens=profiles.filter(p=>p.open);
+  if(!Array.isArray(order)||order.length!==opens.length||new Set(order).size!==opens.length)
+    throw new Error('A lista de abas abertas mudou. Tente organizar novamente.');
+  const byId=new Map(opens.map(p=>[p.id,p]));
+  if(order.some(id=>typeof id!=='string'||!byId.has(id)))throw new Error('A ordem contém uma aba inválida.');
+  let index=0;
+  // Closed profiles keep their original slots; existing object identities,
+  // profile IDs and partitions are not recreated.
+  return profiles.map(p=>p.open?byId.get(order[index++]):p);
+}
+module.exports = { reorderOpenProfiles, MAX_PROFILES, validateAddress, isAllowedURL, hostLabel, clampZoom, createProfile, normalizeConfig, visibleProfiles, trim };
