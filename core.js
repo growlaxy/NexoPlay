@@ -1,5 +1,7 @@
 'use strict';
 
+const { clampVolume } = require('./resources');
+const { normalizeExtensions } = require('./extensions');
 const { randomUUID } = require('node:crypto');
 const { normalizeMosaic } = require('./ui/mosaic');
 const { normalizeTheme } = require('./ui/themes');
@@ -48,7 +50,7 @@ function createProfile(input = {}) {
   const url = validateAddress(input.url);
   return {
     id: randomUUID(), title: trim(input.title, 64) || hostLabel(url), url,
-    open: true, muted: false, zoom: 1
+    open: true, muted: false, zoom: 1, volume:100, extensions:[], suspended:false
   };
 }
 function normalizeConfig(raw) {
@@ -61,7 +63,9 @@ function normalizeConfig(raw) {
       const url = validateAddress(item.url);
       out.profiles.push({
         id: item.id, title: trim(item.title, 64) || hostLabel(url), url,
-        open: item.open !== false, muted: item.muted === true, zoom: clampZoom(item.zoom)
+        open: item.open !== false, muted: item.muted === true, zoom: clampZoom(item.zoom),
+        volume:clampVolume(item.volume), suspended:item.open!==false && item.suspended===true,
+        extensions:normalizeExtensions(item.extensions)
       });
       ids.add(item.id);
     } catch { /* An invalid, old entry cannot navigate the app. */ }

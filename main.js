@@ -7,6 +7,9 @@ const { MAX_PROFILES, validateAddress, isAllowedURL, hostLabel, clampZoom, creat
 const { MAX_VISIBLE, normalizeMosaic, normalizeSplit, validLayout, validLimit, parseKey, layoutApplies } = require('./ui/mosaic');
 const { normalizeTheme, paletteFor } = require('./ui/themes');
 
+const {createMeter,chooseTabs,clampVolume}=require('./resources');
+const extensions=require('./extensions');
+
 app.enableSandbox();
 app.setName('NexoPlay');
 app.setAppUserModelId('com.nexoplay.desktop');
@@ -24,6 +27,200 @@ let lastBounds = [];
 let restoredInitial = false;
 const shellPath = path.join(__dirname, 'ui', 'index.html');
 
+let collect = createMeter();
+let meterTimer;
+let limitFrames=false, tinyFPS=15, maxPower=false;
+function startMeter(){
+  clearInterval(meterTimer);
+  if(!win||win.isDestroyed()||win.isMinimized()||shuttingDown)return;
+  collect=createMeter();
+  sendMetrics();
+  meterTimer=setInterval(sendMetrics,2500);
+}
+function sendMetrics() {
+  if (!win || win.isDestroyed() || shuttingDown) return;
+  try {
+    const ids = [];
+    for (const [id,tab] of runtime) {
+      const wc=tab.view.webContents;
+      if (!wc.isDestroyed()) ids.push([id,wc.getOSProcessId()]);
+    }
+    const sample = collect(app.getAppMetrics(),ids,performance.now());
+    win.webContents.send('nexo:metrics',sample);
+  } catch {
+    if (!win.isDestroyed()) win.webContents.send('nexo:metrics',{cpu:null,ram:null,tabs:{}});
+  }
+}
+
+function updateAudio(p, tab=runtime.get(p.id)) {
+  const wc=tab?.view.webContents;
+  if (!wc || wc.isDestroyed()) return;
+  wc.setAudioMuted(p.muted || p.volume===0);
+  wc.send('nexo:volume',p.volume);
+}
+function updateReduced(tab) {
+  const wc=tab.view.webContents;
+  if (!wc.isDestroyed()) wc.send('nexo:reduced',tab.tiny,maxPower ? 1 : limitFrames ? tinyFPS : 0);
+}
+function setTiny(tab,small) {
+  if (!tab || isFloating(tab) || tab.tiny===small) return;
+  if (small) {
+    tab.normalBounds=tab.view.getBounds();
+  } else if (tab.normalBounds) {
+    // An off-page or unfocused tab also needs its regular viewport back.
+    tab.view.setVisible(false);
+    setGameBounds(tab,tab.normalBounds);
+    tab.normalBounds=null;
+  }
+  tab.tiny=small;
+  updateReduced(tab);
+}
+function selectAvailable() {
+  const current=getActive(), next=embeddedOpenProfiles();
+  if (next.length && (current?.suspended || runtime.get(current?.id)?.tiny)) {
+    config.activeId=mosaicAnchor(next).id;
+  }
+}
+function keepOneLarge(id) {
+  if(!maxPower)return;
+  for(const other of runtime.values()){
+    if(other.id!==id && other.status==='ready' && !isFloating(other))setTiny(other,true);
+  }
+}
+function setMaximum(enabled){
+  if(maxPower===enabled)return;
+  maxPower=enabled;
+  for(const t of runtime.values())if(t.tiny)updateReduced(t);
+}
+function updateTabSize(mode,id) {
+  if (mode==='normal') {
+    const p=getProfile(id);
+    if (!p?.open) throw new Error('A aba já foi fechada.');
+    if(maxPower)return setActive(id);
+    setTiny(runtime.get(id),false);
+  } else {
+    if (!['single','restore','others','all','max'].includes(mode)) throw new Error('Opção de tamanho inválida.');
+    const list=snapshot().profiles;
+    const selected=chooseTabs(list,config.activeId,mode==='max'?'all':mode,id);
+    const anySmall=list.some(p=>p.tiny);
+    if(!selected.length && mode!=='restore' && !(mode==='max' && anySmall)) throw new Error('Não há jogos prontos para reduzir nessa seleção.');
+    if(mode==='max')setMaximum(true);
+    for(const p of selected) setTiny(runtime.get(p.id),mode!=='restore');
+    if(mode!=='max'&&mode!=='single')setMaximum(false);
+  }
+  selectAvailable();
+  lastBounds=[]; reconcileViews(); changed();
+}
+async function suspendProfile(p) {
+  const tab=runtime.get(p?.id);
+  if (!p?.open || !tab || isFloating(tab)) throw new Error('Retorne a aba à janela principal antes de suspender.');
+  const choice=await dialog.showMessageBox(win,{
+    type:'warning',title:'Liberar memória',message:'Suspender “'+p.title+'”?',
+    detail:'O jogo vai parar e a página será descarregada. Salve seu progresso antes de continuar. Ao retomar, o site será carregado de novo. Seus dados locais serão preservados.',
+    buttons:['Cancelar','Suspender aba'],defaultId:0,cancelId:0,noLink:true
+  });
+  if (choice.response!==1 || runtime.get(p.id)!==tab || isFloating(tab) || shuttingDown) return;
+  p.suspended=true;
+  destroyView(p.id);
+  selectAvailable();
+  lastBounds=[];reconcileViews();changed();
+}
+
+async function restoreExtensions(tab,profile,ses) {
+  for(const entry of profile.extensions) {
+    if (!entry.enabled || runtime.get(tab.id)!==tab) continue;
+    try {
+      await extensions.loadSaved(ses,entry);
+      if (runtime.get(tab.id)!==tab && !runtime.has(tab.id)) extensions.unload(ses,entry.id);
+    } catch(err) {
+      tab.extErrors[entry.id]=trim(err.message,155);
+    }
+  }
+}
+const store=require('./store');
+const addonFiles=require('./addon-files');
+const addonRoot=path.join(app.getPath('userData'),'ImportedExtensions');
+let addonTask=null;
+async function installExtension(profile,opts={}) {
+  if(!profile?.open || profile.suspended)throw new Error('Escolha uma aba aberta.');
+  if(addonTask)throw new Error('Já há uma instalação em andamento.');
+  const targets=extensions.peersFor(profile,config.profiles,opts.group===true).map(p=>{
+    const tab=runtime.get(p.id);
+    if(!tab||tab.loadingExtensions||tab.extensionsBusy||tab.view.webContents.isDestroyed()) throw new Error('Aguarde o carregamento das abas e tente de novo.');
+    return {tab,p,ses:tab.view.webContents.session,before:p.extensions.length,
+      current:()=>!shuttingDown && p.open && runtime.get(p.id)===tab && !tab.view.webContents.isDestroyed()};
+  });
+  const task=new AbortController();
+  addonTask=task;
+  let source;
+  for(const t of targets) t.tab.extensionsBusy=true;
+  try{
+    if(opts.mode==='store'){
+      const storeId=store.listingId(opts.link);
+      if(targets.every(t=>t.p.extensions.some(e=>e.id===storeId)))throw new Error('A extensão já está na lista dessas abas.');
+      const data=await store.getPackage(storeId,globalThis.fetch,task.signal);
+      source=await addonFiles.prepare(addonRoot,data,'Chrome Web Store\n'+storeId,storeId);
+    }else if(opts.mode==='zip'||opts.mode==='drop'){
+      let file=opts.filename;
+      if(opts.mode==='zip'){
+        const selection=await dialog.showOpenDialog(win,{title:'Abrir extensão em ZIP',buttonLabel:'Revisar extensão',
+          filters:[{name:'Extensão em ZIP',extensions:['zip']}],properties:['openFile']});
+        if(selection.canceled||!selection.filePaths.length)return [];
+        file=selection.filePaths[0];
+      }
+      const data=await addonFiles.readZip(file);
+      source=await addonFiles.prepare(addonRoot,data,'ZIP local • '+path.basename(file));
+    }else if(opts.mode && opts.mode!=='folder')throw new Error('Origem de extensão inválida.');
+    if(task.signal.aborted||!targets.every(t=>t.current()))return [];
+    const [first,...rest]=targets;
+    const success=await extensions.addExtension(first.ses,profile,win,dialog,()=>first.current()&&!task.signal.aborted,source,rest);
+    if(!success)return [];
+    changed();
+    return targets.filter(t=>t.p.extensions.length>t.before).map(t=>t.p.id);
+  }finally{
+    for(const t of targets)t.tab.extensionsBusy=false;
+    await addonFiles.cleanup(addonRoot,source,config.profiles);
+    addonTask=null;pushState();
+  }
+}
+async function manageExtension(p,action,extId) {
+  const tab=runtime.get(p?.id);
+  if (!tab || tab.extensionsBusy || tab.loadingExtensions) throw new Error('Aguarde a sessão ou retome a aba.');
+  const ses=tab.view.webContents.session;
+  const current=()=>!shuttingDown && runtime.get(p.id)===tab && p.open;
+  tab.extensionsBusy=true;
+  try {
+    const record=p.extensions.find(entry=>entry.id===extId);
+    if(!record) throw new Error('Extensão não encontrada.');
+    if (action==='extension-enable') {
+      await extensions.loadSaved(ses,record);
+      if(!current()){extensions.unload(ses,record.id);return false;}
+      record.enabled=true;
+    } else {
+      extensions.unload(ses,record.id);
+      record.enabled=false;
+      if(action==='extension-remove') {
+        p.extensions=p.extensions.filter(e=>e!==record);
+        await addonFiles.cleanup(addonRoot,record,config.profiles);
+      }
+    }
+    delete tab.extErrors[record.id];
+    changed();
+    return true;
+  } finally {tab.extensionsBusy=false;pushState();}
+}
+async function reloadInstalled(ids) {
+  if(!Array.isArray(ids)||!ids.length||ids.length>MAX_PROFILES)throw new Error('Escolha as abas a recarregar.');
+  const open=[...new Set(ids)].map(id=>getProfile(id)).filter(p=>p?.open&&!p.suspended);
+  if(!open.length)throw new Error('As abas foram fechadas ou suspensas.');
+  const choice=await dialog.showMessageBox(win,{type:'question',title:'Aplicar extensão',
+    message:open.length===1?'Recarregar “'+open[0].title+'”?':'Recarregar '+open.length+' abas?',
+    detail:'Salve o progresso do jogo antes de recarregar. Você também pode deixar para a próxima vez que abrir o site.',
+    buttons:['Agora não','Recarregar'],defaultId:0,cancelId:0,noLink:true});
+  if(choice.response!==1)return false;
+  for(const p of open)if(p.open&&!p.suspended)retryProfile(p.id);
+  return true;
+}
 function readConfig() {
   try { config = normalizeConfig(JSON.parse(fs.readFileSync(configFile, 'utf8'))); }
   catch (err) {
@@ -58,6 +255,9 @@ function getActive() { return getProfile(config.activeId); }
 function setActive(id) {
   const p = getProfile(id);
   if (!p?.open) throw new Error('Essa aba não está aberta.');
+  if(p.suspended){p.suspended=false;ensureView(p);}
+  keepOneLarge(id);
+  setTiny(runtime.get(p.id),false);
   config.activeId = p.id;
   if (config.mode === 'home') config.mode = 'focus';
   reconcileViews();
@@ -81,7 +281,7 @@ function isFloating(tab) {
   return !!(tab?.floatingWindow && !tab.floatingWindow.isDestroyed());
 }
 function embeddedOpenProfiles() {
-  return config.profiles.filter(p=>p.open&&!isFloating(runtime.get(p.id)));
+  return config.profiles.filter(p=>p.open&&!p.suspended&&!runtime.get(p.id)?.tiny&&!isFloating(runtime.get(p.id)));
 }
 function mosaicAnchor(peers=embeddedOpenProfiles()){
   const activeIndex=config.profiles.findIndex(p=>p.id===config.activeId);
@@ -89,7 +289,10 @@ function mosaicAnchor(peers=embeddedOpenProfiles()){
     peers.find(p=>config.profiles.indexOf(p)>=activeIndex)||peers.at(-1);
 }
 function workspaceProfiles() {
-  if(config.mode!=='grid') return visibleProfiles(config);
+  if(config.mode!=='grid') {
+    const active=getActive();
+    return active?.suspended || runtime.get(active?.id)?.tiny ? [] : visibleProfiles(config);
+  }
   const embedded=embeddedOpenProfiles();
   if(!embedded.length)return [];
   // A floated selection does not consume a mosaic slot.
@@ -109,7 +312,10 @@ function snapshot() {
         forward = wc.navigationHistory.canGoForward();
       } catch {}
     }
-    return { ...p, host: hostLabel(p.url), status: !p.open ? 'closed' : t?.status || 'loading',
+    return { ...p, tiny:!!t?.tiny, extensions:p.extensions.map(({id,name,version,enabled,storeId,importHash})=>({
+          source:storeId?"Chrome Web Store":importHash?"ZIP":"Pasta",
+          id,name,version,enabled,error:t?.extErrors[id]||''})), loadingExtensions:!!t?.loadingExtensions,
+      host: hostLabel(p.url), status: !p.open ? 'closed' : p.suspended ? 'suspended' : t?.status || 'loading',
       currentUrl, pageTitle: t?.pageTitle || '', detail: t?.detail || '',
       audible: t?.audible || false, floating: isFloating(t), back, forward };
   });
@@ -117,7 +323,7 @@ function snapshot() {
   const selected = workspaceProfiles().map(p => p.id);
   return {
     profiles, activeId: active?.id || null, mode: config.mode, sidebar: config.sidebar,
-    visibleIds: selected, startupWarning, version: app.getVersion(),
+    visibleIds: selected, startupWarning, version: app.getVersion(), limitFrames, tinyFPS, maxPower,
     mosaic: config.mosaic, focusCompact: config.focusCompact, theme: config.theme, floatingCount: opened.filter(p=>p.floating).length, mosaicAnchorId:mosaicAnchor()?.id||null, fullscreen: !!(win && !win.isDestroyed() && win.isFullScreen()),
     openedCount: opened.length, onlineCount: opened.filter(p => p.status === 'ready' || p.status === 'loading').length
   };
@@ -201,16 +407,19 @@ function startLoad(tab, url) {
     }
   });
 }
-function ensureView(profile) {
+function ensureView(profile,initialUrl=profile.url) {
   if (runtime.has(profile.id)) return runtime.get(profile.id);
   const ses = safeSession(profile.id);
   const view = new WebContentsView({ webPreferences: {
     session: ses, nodeIntegration: false, nodeIntegrationInSubFrames: false,
+    preload: path.join(__dirname,'game-preload.js'),spellcheck:false,
+    additionalArguments:['--nexo-volume='+profile.volume],
     contextIsolation: true, sandbox: true, webSecurity: true,
     allowRunningInsecureContent: false, backgroundThrottling: false, webviewTag: false,
     devTools: false
   } });
-  const tab = { id: profile.id, view, status: 'loading', currentUrl: profile.url, pageTitle: '', detail: '', audible: false, popups: new Set(), floatingWindow:null, started: Date.now() };
+  const tab = { id: profile.id, view, tiny:false, extErrors:Object.create(null),
+    loadingExtensions:profile.extensions.some(e=>e.enabled),status: 'loading', currentUrl: initialUrl, pageTitle: '', detail: '', audible: false, popups: new Set(), floatingWindow:null, started: Date.now() };
   runtime.set(profile.id, tab);
   const wc = view.webContents;
   view.setBackgroundColor('#10151f');
@@ -218,13 +427,18 @@ function ensureView(profile) {
   view.setVisible(false);
   win.contentView.addChildView(view);
   installNavigationGuards(wc, tab);
-  wc.setAudioMuted(profile.muted);
+  wc.setAudioMuted(profile.muted || profile.volume===0);
+  wc.on('dom-ready',()=>{
+    if (runtime.get(profile.id)!==tab) return;
+    updateAudio(profile,tab);
+    if (tab.tiny) updateReduced(tab);
+  });
   wc.setBackgroundThrottling(false);
   // Electron can emit focus when a native view is shown/restored, even
   // without an interaction. Keep the saved selection through relayouts;
   // activate a game when the user actually interacts with its view.
   const activateInteractedView = () => {
-    if (getProfile(profile.id)?.open && config.activeId !== profile.id &&
+    if (!tab.tiny && getProfile(profile.id)?.open && config.activeId !== profile.id &&
         (isFloating(tab) || (config.mode === 'grid' && view.getVisible()))) {
       config.activeId = profile.id;
       changed();
@@ -244,6 +458,7 @@ function ensureView(profile) {
       tab.detail = '';
       if (isAllowedURL(wc.getURL())) tab.currentUrl = wc.getURL();
     }
+    if(maxPower && config.activeId!==tab.id && tab.status==='ready' && !isFloating(tab))setTiny(tab,true);
     try { wc.setZoomFactor(getProfile(tab.id)?.zoom || 1); } catch {}
     reconcileViews(); pushState();
   });
@@ -273,8 +488,12 @@ function ensureView(profile) {
     tab.status = 'error'; tab.detail = 'O processo do jogo foi encerrado. Clique em Tentar novamente.';
     reconcileViews(); pushState();
   });
-  // No script injection, no game control and no interception of credentials.
-  startLoad(tab, profile.url);
+  // Content scripts must be registered before the first navigation.
+  if (!tab.loadingExtensions) startLoad(tab,initialUrl);
+  else restoreExtensions(tab,profile,ses).finally(()=>{
+    tab.loadingExtensions=false;
+    if (runtime.get(profile.id)===tab && !shuttingDown) startLoad(tab,tab.currentUrl);
+  });
   return tab;
 }
 function fitFloating(tab) {
@@ -310,7 +529,9 @@ function floatingBounds(){
 function floatProfile(id){
   const p=getProfile(id);
   if(!p?.open)throw new Error('Abra a aba antes de destacá-la.');
+  if(p.suspended) throw new Error('Retome a aba antes de destacar o jogo.');
   const tab=ensureView(p);
+  setTiny(tab,false);
   if(isFloating(tab)){releaseFloating(tab,true);return;}
   if(tab.view.webContents.isDestroyed()||tab.status==='error')throw new Error('Recarregue a sessão antes de abrir a janela flutuante.');
   let child;
@@ -367,6 +588,12 @@ function destroyView(id) {
   const tab = runtime.get(id);
   if (!tab) return;
   runtime.delete(id);
+  if(!tab.view.webContents.isDestroyed()){
+    const ses=tab.view.webContents.session;
+    for (const entry of getProfile(id)?.extensions||[]){
+      try{extensions.unload(ses,entry.id);}catch{}
+    }
+  }
   releaseFloating(tab,false);
   for (const child of tab.popups) if (!child.isDestroyed()) child.destroy();
   try {
@@ -377,7 +604,8 @@ function destroyView(id) {
 function openProfile(id) {
   const p = getProfile(id);
   if (!p) throw new Error('Sessão não encontrada.');
-  p.open = true;
+  p.open = true; p.suspended=false;
+  keepOneLarge(id);
   config.activeId = id;
   if (config.mode === 'home') config.mode = 'focus';
   ensureView(p);
@@ -388,11 +616,12 @@ function closeProfile(id) {
   if (!p || !p.open) return;
   const before = config.profiles.filter(item => item.open);
   const idx = before.findIndex(item => item.id === id);
-  p.open = false;
+  p.open = false; p.suspended=false;
   destroyView(id);
   const remaining = config.profiles.filter(item => item.open);
   if (config.activeId === id) config.activeId = remaining[Math.min(idx, remaining.length - 1)]?.id || null;
-  if (!remaining.length) config.mode = 'home';
+  if (!remaining.length) {config.mode = 'home';setMaximum(false);}
+  else selectAvailable();
   reconcileViews(); changed();
 }
 function addProfile(input) {
@@ -405,6 +634,8 @@ function addProfile(input) {
 function retryProfile(id) {
   const p = getProfile(id);
   if (!p?.open) return;
+  if(p.suspended) {setActive(id);return;}
+  if(runtime.get(id)?.loadingExtensions)return;
   const tab = runtime.get(id);
   if (!tab || tab.view.webContents.isDestroyed()) { destroyView(id); ensureView(p); }
   else startLoad(tab, isAllowedURL(tab.currentUrl) ? tab.currentUrl : p.url);
@@ -414,25 +645,45 @@ function navigate(id, raw) {
   const p = getProfile(id);
   if (!p?.open) throw new Error('Abra uma sessão primeiro.');
   const url = validateAddress(raw);
-  const tab = ensureView(p);
-  startLoad(tab, url);
+  if(p.suspended) {p.suspended=false; changed();}
+  const tab = runtime.get(p.id);
+  if (!tab) ensureView(p,url);
+  else {
+    setTiny(tab,false);
+    if(tab.loadingExtensions) tab.currentUrl=url;
+    else startLoad(tab, url);
+  }
   reconcileViews();
+}
+function setGameBounds(tab,rect) {
+  const prev=tab.view.getBounds();
+  if (prev.x!==rect.x||prev.y!==rect.y||prev.width!==rect.width||prev.height!==rect.height) tab.view.setBounds(rect);
 }
 function reconcileViews() {
   if (!win || win.isDestroyed()) return;
   const visible = new Set(workspaceProfiles().map(p => p.id));
   const [cw, ch] = win.getContentSize();
   const layouts = new Map(lastBounds.map(b => [b.id, b]));
+  let pixel=0;
   for (const tab of runtime.values()) {
     if(isFloating(tab)){fitFloating(tab);continue;}
-    if (!visible.has(tab.id) || tab.status === 'error') { tab.view.setVisible(false); continue; }
+    if(tab.tiny && tab.status!=='error'){
+      // Use distinct pixels along the lower border, without changing
+      // timers, zoom, throttling, or the game's connection.
+      setGameBounds(tab, {x:pixel++,y:Math.max(ch-1,0),width:1,height:1});
+      if(!tab.view.getVisible())tab.view.setVisible(true);
+      continue;
+    }
     const b = layouts.get(tab.id);
-    if (!b) { tab.view.setVisible(false); continue; }
+    if (!b || !visible.has(tab.id) || tab.status==='error') {
+      if(tab.view.getVisible())tab.view.setVisible(false);
+      continue;
+    }
     const x = Math.max(0, Math.min(cw, b.x)), y = Math.max(0, Math.min(ch, b.y));
     const width = Math.max(0, Math.min(cw - x, b.width)), height = Math.max(0, Math.min(ch - y, b.height));
     if (width < 10 || height < 10) { tab.view.setVisible(false); continue; }
-    tab.view.setBounds({ x, y, width, height });
-    tab.view.setVisible(true);
+    setGameBounds(tab,{ x, y, width, height });
+    if (!tab.view.getVisible()) tab.view.setVisible(true);
   }
 }
 function setLayoutBounds(bounds) {
@@ -548,6 +799,7 @@ function installIPC() {
           // The renderer asks for explicit confirmation; keep others' data intact.
           closeProfile(id);
           config.profiles = config.profiles.filter(item => item.id !== id);
+          for(const entry of p.extensions)await addonFiles.cleanup(addonRoot,entry,config.profiles);
           changed();
           try { const ses = sessionFor(id); await ses.clearStorageData(); await ses.clearCache(); }
           catch { return { ok: true, warning: 'Sessão removida da lista; alguns dados locais podem permanecer no disco.', state: snapshot() }; }
@@ -560,8 +812,43 @@ function installIPC() {
           if (wc && !wc.isDestroyed()) { wc.stop(); if (tab.status === 'loading') tab.status = 'ready'; pushState(); }
           break;
         case 'start': if (p?.open) navigate(p.id, p.url); break;
+        case 'size-mode': updateTabSize(value,id); break;
+        case 'limit-frames':
+          if(typeof value==='number'){
+            if(![1,5,10,15,30].includes(value))throw new Error('Taxa de quadros inválida.');
+            tinyFPS=value;limitFrames=true;
+          } else {
+            if(maxPower)tinyFPS=1;
+            limitFrames=value===true;
+          }
+          maxPower=false;
+          for (const game of runtime.values()) if (game.tiny) updateReduced(game);
+          pushState();
+          break;
+        case 'suspend': await suspendProfile(p); break;
+        case 'resume': if (p?.open) setActive(p.id); break;
+        case 'extension-add': {
+          const installed=await installExtension(p,value||{});
+          return {ok:true,modified:!!installed.length,installed,state:snapshot()};
+        }
+        case 'extension-cancel': addonTask?.abort();return {ok:true};
+        case 'extension-reload': return {ok:true,modified:await reloadInstalled(value),state:snapshot()};
+        case 'extension-enable':
+        case 'extension-disable':
+        case 'extension-remove':
+          return {ok:true,modified:await manageExtension(p,type,value),state:snapshot()};
+        case 'volume':
+          if(!p || !Number.isFinite(value)) throw new Error('Volume inválido.');
+          p.volume=clampVolume(value);
+          if(p.volume>0) p.muted=false;
+          updateAudio(p);changed();
+          break;
         case 'mute':
-          if (p) { p.muted = !p.muted; if (wc && !wc.isDestroyed()) wc.setAudioMuted(p.muted); changed(); }
+          if(p){
+            if(p.volume===0) {p.volume=100;p.muted=false;}
+            else p.muted=!p.muted;
+            updateAudio(p);changed();
+          }
           break;
         case 'zoom':
           if (p) {
@@ -682,16 +969,21 @@ function createWindow() {
   win.webContents.on('did-finish-load', () => {
     if (!restoredInitial) {
       restoredInitial = true;
-      for (const p of config.profiles) if (p.open) ensureView(p);
+      for (const p of config.profiles) if (p.open && !p.suspended) ensureView(p);
+      startMeter();
     }
     pushState();
   });
+  win.on('minimize',()=>clearInterval(meterTimer));
+  win.on('restore',startMeter);
   win.on('resize', () => reconcileViews());
   win.on('enter-full-screen', () => pushState());
   win.on('leave-full-screen', () => pushState());
   win.on('ready-to-show', () => win.show());
   win.on('close', () => {
     shuttingDown = true;
+    addonTask?.abort();
+    clearInterval(meterTimer);
     clearTimeout(saveTimer);
     saveConfig();
     for (const id of [...runtime.keys()]) destroyView(id);
